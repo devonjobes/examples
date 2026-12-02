@@ -44,10 +44,12 @@ are illustrative.
 | | |
 |---|---|
 | **Host** | Single-node k3s on Ubuntu Server LTS, one small AMD APU |
-| **GPU** | AMD Radeon 890M iGPU (Strix Point, `gfx1150`), 32 GB unified memory, ~22 GiB usable Vulkan budget |
+| **GPU** | AMD Radeon 890M iGPU (Strix Point, `gfx1150`), no dedicated VRAM — a 32 GiB aperture onto system RAM (~33 GiB usable) |
 | **Model** | gpt-oss-20b, MXFP4 quant (~11.3 GiB), served on llama.cpp **Vulkan** |
-| **Serving** | `llama-server` on :9090, OpenAI-compatible `/v1`, one slot, 131k capacity (agent works at 32k) |
-| **Agent** | OpenClaw Gateway in namespace `openclaw` (:18789) |
+| **Serving** | `llama-server` on :9090, OpenAI-compatible `/v1`, one slot, 131k window, 12k output reserve |
+| **Agent** | OpenClaw Gateway (:18789): MCP for GitHub + search, a skill for Microsoft 365 |
+| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill (Google Workspace removed) |
+| **Memory** | 64 GB DDR5 SODIMM, two sticks (dual-channel; the host shipped with one) |
 | **Search** | Shared SearXNG + FlareSolverr stack behind one MCP service |
 | **Ingress** | k3s Traefik, one hostname, path split `/llm` and `/`, TLS from a private CA |
 
@@ -78,7 +80,7 @@ Two facts drive the whole design:
    │ Pod llama-cpp-vulkan-*             │  │ Pod openclaw-*                     │
    │                                    │  │                                    │
    │  llama-server :9090                │  │  gateway :18789 (UI + WS)          │
-   │   ├─ gpt-oss-20b on Vulkan0        │  │  gog (stdio MCP)                   │
+   │   ├─ gpt-oss-20b on Vulkan0        │  │  outlook skill (exec)              │
    │   └─ MCP client (stdio bridge)     │  │  github (remote MCP)               │
    │                                    │  │  PVC <state dir> 10 GiB            │
    └─────────────────┬──────────────────┘  └─────────────────┬──────────────────┘
@@ -131,11 +133,11 @@ layer is not in that path.
 
 | Object | Notes |
 |---|---|
-| `Deployment` | 1 replica, `Recreate`; three init containers, one gateway container |
+| `Deployment` | 1 replica, `Recreate`; two init containers, one gateway container |
 | `PersistentVolumeClaim` | 10 GiB `local-path`, mounted at the agent state root |
 | `Service` | `ClusterIP`, 18789 |
 | `ConfigMap` | Gateway config + workspace rules, seeded **only when missing** |
-| `Secret` | Gateway token, model-provider key, keyring password, GitHub token |
+| `Secret` | Gateway token, model-provider key, GitHub token, Monday key, backup passphrase |
 | `Secret` (TLS) | Router certificate for `<HOST>` (TLS secrets are namespace-scoped) |
 | `NetworkPolicy` | Only the ingress namespace may reach 18789 |
 | `IngressRoute` ×2 | `websecure` for `/` excluding `/llm`; `web` → HTTPS redirect |
@@ -154,7 +156,7 @@ layer is not in that path.
 
 | Workload | Requests | Limits |
 |---|---|---|
-| `llama-server` | 12 GiB RAM, 8 CPU, 1 GPU | 20 GiB RAM, 12 CPU, 1 GPU |
+| `llama-server` | 12 GiB RAM, 8 CPU, 1 GPU | 26 GiB RAM, 12 CPU, 1 GPU |
 | `gateway` | 256 MiB, 100m | 3 GiB, 1 CPU |
 | `mcp-searxng` | 128 MiB, 100m | 512 MiB, 500m |
 | `searxng` | 256 MiB, 100m | 768 MiB, 1 CPU |
@@ -163,6 +165,12 @@ layer is not in that path.
 The gateway runs under a V8 heap cap well below its container limit, because heavy CLI
 commands share the same cgroup: raising the memory limit is the correct fix for
 pressure, not raising the heap.
+
+The llama limit has the same shape but a different trap: it must clear the **peak** GPU
+footprint, not the idle one. At 131k the server idled at 14.8 GiB but peaked at
+**19.93 GiB** during a single short completion, which `OOMKilled` it (exit 137) under the
+old 20 GiB limit. Idle `mem_info_gtt_used` understates the requirement; sample it while
+generating.
 
 ---
 
@@ -177,26 +185,33 @@ private CA.**
 | D1 | Single-node k3s on bare Ubuntu | One box; k3s supplies the service load balancer, Traefik and a local-path provisioner with no control-plane burden | Minikube, kind, kubeadm — each adds a layer without benefit on one host |
 | D2 | Abandon Ollama | Its runtime filters this iGPU out of the GPU path; older releases could not pull current models; forcing the Vulkan backend hung or produced zero tokens | Vendor workaround environment variables — none survived |
 | D3 | llama.cpp with the **Vulkan** backend | ROCm on this APU was slow and needed unofficial overrides; Vulkan uses the host RADV stack, needs only the DRM device nodes, and cut the image from ~22 GB to ~821 MB | ROCm build — worked, but slow and heavy |
-| D4 | **gpt-oss-20b MXFP4** as the served model | ~11.3 GiB fits the 20 GiB container and the ~22 GiB usable Vulkan budget with room for the model's full 131k context; MXFP4 is the model's native quant; its chat template carries reasoning effort and tool calls | Dense Qwen3-14B (~4.6 t/s); Qwen3-30B-A3B (18.6 GB, failed to load); Gemma-26B-A4B (evaluated) |
+| D4 | **gpt-oss-20b MXFP4** as the served model | ~11.3 GiB fits the 26 GiB container and the 32 GiB GPU aperture with room for the model's full 131k context; MXFP4 is the model's native quant; its chat template carries reasoning effort and tool calls | Dense Qwen3-14B (~4.6 t/s); Qwen3-30B-A3B (18.6 GB, failed to load); Gemma-26B-A4B (evaluated) |
 | D5 | One slot, 131k context, `--jinja`, low reasoning effort | One GPU, one model; a single slot keeps latency predictable and stops background title generation from competing with real work. The chat template requires `--jinja`, and reasoning effort is passed as a template argument | Multiple slots — more KV cache and queueing, no throughput win on one iGPU |
 | D6 | **No browser in the stack** | The headless-browser sidecar and its MCP bridge were removed: bare headless shells are blocked by most sites, the reduced tool surface was three verbs, llama.cpp discards image parts of tool results, and the model is text-only. Page text comes from the search server's URL-read tool, which needs no browser | Chromium sidecars; Chromium inside the gateway image |
 | D7 | Gateway in its own namespace | Isolation boundary: only the UI is published, the service stays `ClusterIP`, and the model is reached across namespaces by DNS | Same-pod variant — kept as a reference only, never run alongside |
 | D8 | Path routing: UI at `/`, model at `/llm` | One hostname, one certificate, no extra DNS names. `/llm` is stripped because the server has no prefix support; the gateway router excludes `/llm` instead of stripping it | Subdomains (more DNS/cert work); a `/bot` prefix (removed) |
 | D9 | Private CA for a `.local` name | Public CAs cannot issue for `.local` (reserved for mDNS) and no public validation method applies; a private root trusted once per client is the practical browser-trusted option | ACME/Let's Encrypt (not issuable); DNS-01 on a public zone (rolled back by choice); public-IP cert (needs a public IP, 6-day lifetime); plain self-signed (browser warnings) |
 | D10 | Local model primary; hosted models for fallback, vision and utility | Keeps normal chat and tool use on the LAN and the GPU; hosted models only handle images, titles and failover. There is no difficulty router — "think harder" is a deliberate model switch | A second local model — would queue on the single slot |
-| D11 | Google Workspace via a CLI/MCP pair, plus a WhatsApp channel | The CLI gives Gmail/Drive/Docs/Sheets/Calendar tools and contacts without a browser; WhatsApp is a native channel with DM pairing and an open group policy | Gmail-as-a-channel (does not exist in this build); hosted Google MCP preview (not used) |
+| D11 | **Microsoft 365 replaces Google Workspace**, through the `outlook-calendar` skill, plus a WhatsApp channel | One Graph app registration (`MSGRAPH_CLIENT_ID`/`TENANT_ID`) covers mail, calendar, OneDrive and Word, so a single token replaces a CLI-plus-MCP pair. The skill is a documented CLI surface (`calendar.mjs`) behind exec; WhatsApp stays a native channel with DM pairing and an open group policy | The `gog` Google Workspace CLI/MCP pair (removed — Gmail/Drive/Docs/Sheets are gone); hosted Google MCP preview |
 | D12 | Config lives on the volume after first boot | The gateway can be reconfigured from the UI without losing state; the ConfigMap is a seed, not a live source | Treating the ConfigMap as authoritative — changes are silently ignored after first boot |
 | D13 | **One shared search stack** | Both consumers are MCP clients of one service: one metasearch config, one result cache, and one renderer/solver (the expensive part). Decoupled from the GPU pod's 12 GB model reloads | Two sets of sidecars; calling into the GPU pod's own search sidecar, which coupled search availability to model restarts |
 | D14 | **No speculative decoding** | Measured, not assumed: the EAGLE3 Q8 draft gave **7.15 t/s against 13.96** with only 9.2% draft acceptance. Generation here is bandwidth-bound, so the draft competes for the same bytes and low acceptance is a pure loss | EAGLE3 drafts shipped with the model; the build supports `draft-eagle3` |
-| D15 | **Rules-only workspace instructions** | `AGENTS.md` is injected every turn, so explanation was moved to `LLAMA.md`: 8,540 → 4,026 bytes (~1,100 tokens returned). Verified with a live turn: 24,111-token prompt, 465 new tokens | A prose-heavy rules file — reads better, costs budget on every request |
+| D15 | **Rules-only workspace instructions** | `AGENTS.md` is injected every turn, so explanation was moved to `LLAMA.md`: 8,540 → ~5,300 bytes (~1,100 tokens returned, and later reworded for correctness). Verified with a live turn: 24,111-token prompt, 465 new tokens | A prose-heavy rules file — reads better, costs budget on every request |
+| D16 | **Tools via MCP, procedures via skills** | MCP is kept for tool surfaces with typed schemas (GitHub, search); Microsoft 365 is a skill because its 40-odd Graph operations are better expressed as one documented CLI than 40 schemas injected every turn. The cost is real: a skill id is not a tool id, so `dispatch_action` answers "This id names a skill" | Every integration as an MCP server — the removed `gog` server carried its own stdio bridge, keyring wrapper and init container |
 
 ### 3.1 Why this host
 
-The host is a 32 GB unified-memory APU: a laptop-class CPU with a Radeon 890M iGPU and
+The host is a 64 GB unified-memory APU: a laptop-class CPU with a Radeon 890M iGPU and
 no discrete card. That is the whole point — one low-power box, no PCIe GPU, no
 separate power/cooling budget — and it sets a hard ceiling. Everything downstream
 (model size, backend, context length, slot count) follows from that ceiling rather
 than from preference.
+
+It shipped with a single 32 GB stick. Filling the second SODIMM slot was the
+highest-impact change in the entire build — generation went from 13.9 to **26.7 t/s**
+and prefill from 329 to 417 t/s, with no configuration change at all. The box had been
+running at half its memory bandwidth for the whole project, and no amount of backend
+tuning could have recovered it.
 
 Three lessons came out of the hardware selection, in order of how much they cost to
 learn:
@@ -207,8 +222,9 @@ learn:
 2. **Drivers are part of the model.** The GPU stack, the kernel driver and the
    container's userspace loader are three separate things, and any one of them missing
    produces the same useless symptom: silent CPU fallback.
-3. **Memory is the real constraint.** Unified memory means the GPU budget and the
-   system budget are the same pool, and the graphics translation table default caps
+3. **Memory is the real constraint — and channels matter more than capacity.** Unified
+   memory means the GPU budget and the system budget are the same pool, and the
+   graphics translation table default caps
    what the GPU may take from it.
 
 ### 3.2 Why llama.cpp and not Ollama
@@ -333,8 +349,8 @@ have to fit under it.
 
 | Knob | Default | Deployed | Effect |
 |---|---|---|---|
-| `amdgpu.gttsize` | ~half of RAM | 20,480 MB | Raises the address space the GPU may map |
-| `ttm.pages_limit` | ~14.26 GB (half of RAM, in 4 KiB pages) | 5,242,880 pages (20 GiB) | The allocator's cap on buffer objects; binds when lower than `gttsize` |
+| `amdgpu.gttsize` | ~half of RAM | 32,768 MB | Raises the address space the GPU may map |
+| `ttm.pages_limit` | ~half of RAM, in 4 KiB pages | 8,388,608 pages (32 GiB) | The allocator's cap on buffer objects; binds when lower than `gttsize` |
 
 **Set both.** `gttsize` only builds the aperture; the pages behind it come from TTM, so
 raising one without the other produces a window that looks bigger than the memory it can
@@ -351,16 +367,21 @@ much.
 
 Cost, measured rather than estimated: each step of 32k tokens adds 0.85–1.0 GiB, about
 **30 KiB per token**. At the full 131k the GPU holds 14.8 GiB (13.4 GiB of GTT plus
-1.4 GiB of the 2 GiB firmware carve-out), and the server still reports **7,369 MiB free**
-of its 22,528 MiB budget. Loading the whole window takes about five seconds when the
+1.4 GiB of the 2 GiB firmware carve-out), and the server still reports **18,634 MiB free**
+of its 33,792 MiB budget. Loading the whole window takes about five seconds when the
 model file is in page cache.
 
 Read the total from the server, not from `vulkaninfo`: the driver splits the budget
 across two heaps, and llama.cpp sums them. Querying before the ceiling was raised showed
-~14,600 MiB; after raising both knobs the same command reports 22,528 MiB.
+~14,600 MiB; after raising both knobs the same command reports 33,792 MiB.
 
 Raising the ceiling is a boot-time change: edit the kernel command line, regenerate the
-boot config, reboot. No pod restart can pick it up.
+boot config, reboot. No pod restart can pick it up — and both steps are required. Editing
+`/etc/default/grub` without re-running the generator leaves the old line in the boot
+config, and a malformed value takes the GPU away entirely rather than being ignored:
+`ttm.pages_limit=12,582,912` is rejected for the comma, `ttm` fails to load, `amdgpu`
+depends on it and so cannot load either, and `/dev/dri` never appears — which surfaces as
+a `Pending` pod failing a `hostPath` check, several layers away from the real cause.
 
 ### 4.4 Rollouts need `Recreate` with one GPU
 
@@ -385,20 +406,25 @@ account token. `/tmp` is the only writable path, supplied by an `emptyDir`.
 
 ### 5.1 Init ordering
 
-Three init containers, in order, because each depends on the previous:
+Two init containers, in order, because each depends on the previous:
 
 1. **Ownership repair.** The local-path provisioner creates the volume root
    root-owned. The gateway's plugin and CLI paths require the unprivileged UID to own
    the state root, so this chowns it, repairs stray root-owned files left by one-off
    pods, and sets a restrictive mode.
-2. **Helper install.** Downloads a single static CLI binary for Google Workspace to the
-   volume (cached across restarts) and writes wrapper scripts plus a keyring password
-   file. The wrappers exist because **MCP stdio children do not inherit the container
-   environment**: without an explicit home directory the CLI falls back to the
-   read-only image layer and fails with a permission error. This is a class of bug
-   worth designing around once rather than debugging per integration.
-3. **Config seed.** Copies the gateway config and workspace rules from the ConfigMap
+2. **Config seed.** Copies the gateway config and workspace rules from the ConfigMap
    **only if missing**, then prepares the writable `/tmp` subdirectory.
+
+The Microsoft 365 skill is not installed by an init container: it is a directory of
+scripts in the agent's skills path, with its Graph token at
+`~/.openclaw/outlook/token.json` on the volume. The Google path needed a third init
+container to download a CLI binary and write a keyring password; a skill that calls
+`node` needs neither.
+
+One lesson survived that removal: **the container environment does not propagate to
+child processes the agent spawns.** Any CLI a skill wraps must set its own `HOME` and
+auth path, or it falls back to the read-only image layer and dies with a permission
+error.
 
 ### 5.2 Context budget and the static floor
 
@@ -408,7 +434,7 @@ is given:
 
 ```
 prompt budget = min(server -c, gateway contextWindow) − maxTokens
-              = min(131072, 131072) − 6144 = 124928
+              = min(131072, 131072) − 12288 = 118784
 ```
 
 The original split left the prompt budget a few thousand tokens short of a typical
@@ -421,8 +447,8 @@ the fetch succeeded. Both numbers moved together: to 40,960 in the config, then 
 |---|---|---|---|
 | Server context | 32,768 | **131,072** | What the server allocates |
 | Gateway context window | 32,768 | **131,072** | What a turn may fill |
-| Gateway max output tokens | 8,192 | 6,144 | Output reserve |
-| Prompt budget | 24,576 | 124,928 | What compaction targets |
+| Gateway max output tokens | 8,192 | 12,288 | Output reserve |
+| Prompt budget | 24,576 | 118,784 | What compaction targets |
 
 **Every turn carries a fixed tax before any conversation.** System prompt, tool catalog
 and workspace rules are sent on each request. Measured on a fresh session, a one-word
@@ -433,10 +459,11 @@ only **465** tokens were new, the other 23,646 served from the prompt cache. So 
 is paid once per session in prefill and every turn in headroom. At a 32k working window
 it left ~5.7k for conversation and compaction ran constantly; at 131k it is noise.
 
-The rules file was therefore trimmed to **rules only** — 8,540 bytes down to 4,026, about
-1,100 tokens returned — with its explanatory prose and CLI examples moved to the server
-runbook. Splitting instructions from explanation is what keeps the per-turn tax from
-crowding out the conversation.
+The rules file was therefore trimmed to **rules only** — 8,540 bytes down to ~5,300
+(4,026 before it was reworded for correctness) — with its explanatory prose and CLI
+examples moved to the server runbook. Splitting instructions from explanation is what
+keeps the per-turn tax from crowding out the conversation; keeping those instructions
+*accurate* turned out to matter more than keeping them short.
 
 **The failure mode is drift between the two sides.** For a while the gateway's config
 declared 40,960 while the server still ran 32,768, because the manifest had been edited
@@ -445,15 +472,25 @@ truncated; the real budget was 26,624. The number that matters is
 `min(server, gateway) − maxTokens`, so both sides change in the same pass, and the check
 afterwards is the server's own `n_ctx_slot`, not the config file.
 
-**Why the gateway stays at 32k while the server has 131k.** Prompt length is paid
-twice: once in prefill before the first token, and again in attention on every generated
-token. Measured on this host:
+**The gateway now runs the full 131k window.** That is a deliberate reversal: at a 32k
+working set the agent compacted constantly and lost tool results mid-task, and the extra
+room is worth the latency. The output reserve moved to 12,288 at the same time — a
+tool-calling turn has to fit its reasoning *and* the tool-call JSON inside one response,
+and at 6,144 a long automation spec was being cut mid-call.
+
+Prompt length is paid twice: once in prefill before the first token, and again in
+attention on every generated token. Measured on this host:
 
 | Context | Generation | Prefill |
 |---|---|---|
-| ~0 tokens | 13.9 t/s | — |
-| 37k tokens | 10.7 t/s | 265–400 t/s |
-| 62k tokens | 9.3 t/s | 329 t/s |
+| ~0 tokens | 13.9 → **26.7 t/s** | — |
+| 37k tokens | 10.7 → ~20 t/s (interpolated) | 265–400 t/s |
+| 62k tokens | 9.3 → **17.5 t/s** | 329 → 417 t/s |
+
+The second SODIMM was the highest-impact change in the whole build: **1.9× generation and
+1.27× prefill**, with no configuration change at all. It is also the one thing the
+software tuning could never deliver — the earlier bandwidth probe of ~33 GB/s was a
+single-channel figure, and doubling the channels doubles what the iGPU can stream.
 
 Letting the agent accumulate history toward 120k therefore costs speed on every token and
 turns any prompt-cache miss into minutes of prefill. Capping the working set keeps turns
@@ -605,10 +642,11 @@ intended trade.
 | Secrets at rest | Encrypted only if the cluster's secrets-encryption option is enabled |
 | Agent guardrails | A workspace rule forbids installing software — a rule, not a sandbox |
 
-The most sensitive asset is the mailbox grant: the Google integration can send mail,
-holds a refresh token on the volume, and is also reachable by the agent's exec tool,
-which bypasses the MCP allowlist. Narrowing it means dropping the send permission, and
-accepting that exec access is a separate hole.
+The most sensitive asset is the mailbox grant: the Microsoft 365 app registration can
+send mail and read OneDrive, its refresh token sits at `~/.openclaw/outlook/token.json`
+on the volume, and the same CLI is reachable by the agent's exec tool, which bypasses any
+tool allowlist. Narrowing it means removing `Mail.Send` at the app registration, not
+editing instructions.
 
 ---
 
@@ -628,7 +666,7 @@ is not arbitrary: several steps fail confusingly if run out of sequence.
 | 6 | **Image** — build the Vulkan + Node image, import it into containerd (no registry), prove GPU visibility from the image itself | The image lists `Vulkan0` with the iGPU |
 | 7 | **Foundations** — three namespaces; the search secret in the search namespace; gateway secrets; private CA and one leaf pushed into **both** namespaces | Both TLS secrets present before any route is applied |
 | 8 | **Workloads** — search first, then the model (wait for the load), then the gateway | Search pod healthy; `/health` returns ok; gateway ready |
-| 9 | **First boot** — set provider, MCP servers and channels through the UI or the volume copy; understand that the volume wins afterwards | A prompt is answered by the local model |
+| 9 | **First boot** — set provider, MCP servers and channels; register the Microsoft 365 app and complete the device-code auth so the Graph token lands on the volume; understand that the volume wins afterwards | A prompt is answered by the local model; the skill's `whoami` returns `ok` |
 
 Constraints worth writing down before starting:
 
@@ -682,6 +720,8 @@ path.
 | Search is a shared dependency | Its pod restarting removes search from both consumers at once |
 | The GPU ceiling is set in the kernel command line | It is a boot-time setting; changing it means editing GRUB, regenerating the boot config and rebooting — not a pod restart |
 | One slot | Concurrency is a queue; utility traffic is deliberately routed to a hosted model to keep the slot free |
+| Device-code auth needs a human with a browser | A fresh install cannot complete Microsoft 365 setup unattended; the code/URL must be entered once, then the token lives on the volume |
+| Skills are not MCP tools | An id that names a skill is rejected by the tool dispatcher; instructions must name the CLI path, and `AGENTS.md` is the only place the agent reads them |
 
 Maintenance cadence:
 
