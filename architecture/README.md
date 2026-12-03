@@ -48,7 +48,7 @@ are illustrative.
 | **Model** | gpt-oss-20b, MXFP4 quant (~11.3 GiB), served on llama.cpp **Vulkan** |
 | **Serving** | `llama-server` on :9090, OpenAI-compatible `/v1`, one slot, 131k window, 12k output reserve |
 | **Agent** | OpenClaw Gateway (:18789): MCP for GitHub + search, a skill for Microsoft 365 |
-| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill (Google Workspace removed) |
+| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill  |
 | **Memory** | 64 GB DDR5 SODIMM, two sticks (dual-channel; the host shipped with one) |
 | **Search** | Shared SearXNG + FlareSolverr stack behind one MCP service |
 | **Ingress** | k3s Traefik, one hostname, path split `/llm` and `/`, TLS from a private CA |
@@ -168,7 +168,7 @@ pressure, not raising the heap.
 
 The llama limit has the same shape but a different trap: it must clear the **peak** GPU
 footprint, not the idle one. At 131k the server idled at 14.8 GiB but peaked at
-**19.93 GiB** during a single short completion, which `OOMKilled` it (exit 137) under the
+**19.93 GiB** during a single short completion, which `OOMKilled` it under the
 old 20 GiB limit. Idle `mem_info_gtt_used` understates the requirement; sample it while
 generating.
 
