@@ -47,8 +47,13 @@ are illustrative.
 | **GPU** | AMD Radeon 890M iGPU (Strix Point, `gfx1150`), no dedicated VRAM — a 32 GiB aperture onto system RAM (~33 GiB usable) |
 | **Model** | gpt-oss-20b, MXFP4 quant (~11.3 GiB), served on llama.cpp **Vulkan** |
 | **Serving** | `llama-server` on :9090, OpenAI-compatible `/v1`, one slot, 131k window, 12k output reserve |
+<<<<<<< HEAD
 | **Agent** | OpenClaw Gateway (:18789): MCP for GitHub + search, a skill for Microsoft 365 |
 | **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill  |
+=======
+| **Agent** | OpenClaw Gateway (:18789): MCP for GitHub, Notion and search, a skill for Microsoft 365 |
+| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill (Google Workspace removed) |
+>>>>>>> f6a792b (updated examples page)
 | **Memory** | 64 GB DDR5 SODIMM, two sticks (dual-channel; the host shipped with one) |
 | **Search** | Shared SearXNG + FlareSolverr stack behind one MCP service |
 | **Ingress** | k3s Traefik, one hostname, path split `/llm` and `/`, TLS from a private CA |
@@ -82,6 +87,7 @@ Two facts drive the whole design:
    │  llama-server :9090                │  │  gateway :18789 (UI + WS)          │
    │   ├─ gpt-oss-20b on Vulkan0        │  │  outlook skill (exec)              │
    │   └─ MCP client (stdio bridge)     │  │  github (remote MCP)               │
+   │                                    │  │  notion (remote MCP)               │
    │                                    │  │  PVC <state dir> 10 GiB            │
    └─────────────────┬──────────────────┘  └─────────────────┬──────────────────┘
                      │                                       │
@@ -137,7 +143,7 @@ layer is not in that path.
 | `PersistentVolumeClaim` | 10 GiB `local-path`, mounted at the agent state root |
 | `Service` | `ClusterIP`, 18789 |
 | `ConfigMap` | Gateway config + workspace rules, seeded **only when missing** |
-| `Secret` | Gateway token, model-provider key, GitHub token, Monday key, backup passphrase |
+| `Secret` | Gateway token, model-provider key, GitHub token, Monday key, Notion token, backup passphrase |
 | `Secret` (TLS) | Router certificate for `<HOST>` (TLS secrets are namespace-scoped) |
 | `NetworkPolicy` | Only the ingress namespace may reach 18789 |
 | `IngressRoute` ×2 | `websecure` for `/` excluding `/llm`; `web` → HTTPS redirect |
@@ -196,8 +202,8 @@ private CA.**
 | D12 | Config lives on the volume after first boot | The gateway can be reconfigured from the UI without losing state; the ConfigMap is a seed, not a live source | Treating the ConfigMap as authoritative — changes are silently ignored after first boot |
 | D13 | **One shared search stack** | Both consumers are MCP clients of one service: one metasearch config, one result cache, and one renderer/solver (the expensive part). Decoupled from the GPU pod's 12 GB model reloads | Two sets of sidecars; calling into the GPU pod's own search sidecar, which coupled search availability to model restarts |
 | D14 | **No speculative decoding** | Measured, not assumed: the EAGLE3 Q8 draft gave **7.15 t/s against 13.96** with only 9.2% draft acceptance. Generation here is bandwidth-bound, so the draft competes for the same bytes and low acceptance is a pure loss | EAGLE3 drafts shipped with the model; the build supports `draft-eagle3` |
-| D15 | **Rules-only workspace instructions** | `AGENTS.md` is injected every turn, so explanation was moved to `LLAMA.md`: 8,540 → ~5,300 bytes (~1,100 tokens returned, and later reworded for correctness). Verified with a live turn: 24,111-token prompt, 465 new tokens | A prose-heavy rules file — reads better, costs budget on every request |
-| D16 | **Tools via MCP, procedures via skills** | MCP is kept for tool surfaces with typed schemas (GitHub, search); Microsoft 365 is a skill because its 40-odd Graph operations are better expressed as one documented CLI than 40 schemas injected every turn. The cost is real: a skill id is not a tool id, so `dispatch_action` answers "This id names a skill" | Every integration as an MCP server — the removed `gog` server carried its own stdio bridge, keyring wrapper and init container |
+| D15 | **Rules-only workspace instructions** | `AGENTS.md` is injected every turn, so explanation was moved to `LLAMA.md`: 8,540 → 4,026 bytes, then ~5,300 after a correctness rewrite; the memory protocol and definition of done later grew it to 19,017 bytes, deliberately. Verified with a live turn: 24,111-token prompt, 465 new tokens | A prose-heavy rules file — reads better, costs budget on every request |
+| D16 | **Tools via MCP, procedures via skills** | MCP is kept for tool surfaces with typed schemas (GitHub, Notion, search); Microsoft 365 is a skill because its 40-odd Graph operations are better expressed as one documented CLI than 40 schemas injected every turn. The cost is real: a skill id is not a tool id, so `dispatch_action` answers "This id names a skill" | Every integration as an MCP server — the removed `gog` server carried its own stdio bridge, keyring wrapper and init container |
 
 ### 3.1 Why this host
 
@@ -278,9 +284,9 @@ count — the bytes read per generated token are what set the token rate.
 | Usable GPU memory reported | ~14,600 MiB |
 
 The 30B failure was a host-level memory budget problem, not a manifest bug: the weights
-alone exceeded what the GPU was allowed to map. The ceiling is now raised to 20 GB, which
-is what makes the full 131k context possible — see [4.3](#43-the-gpu-memory-ceiling) for the
-knob, its cap and the measured cost.
+alone exceeded what the GPU was allowed to map. The ceiling is now raised to 32 GiB (the
+server reports 33,792 MiB), which is what makes the full 131k context possible — see
+[4.3](#43-the-gpu-memory-ceiling) for the knob, its cap and the measured cost.
 
 ---
 
@@ -451,19 +457,24 @@ the fetch succeeded. Both numbers moved together: to 40,960 in the config, then 
 | Prompt budget | 24,576 | 118,784 | What compaction targets |
 
 **Every turn carries a fixed tax before any conversation.** System prompt, tool catalog
-and workspace rules are sent on each request. Measured on a fresh session, a one-word
-message produced an **18,805-token** prompt; `AGENTS.md` alone was 2,140 of those.
+and workspace rules are sent on each request. Measured on a fresh session when the rules
+file was 8,540 bytes, a one-word message produced an **18,805-token** prompt; `AGENTS.md`
+alone was 2,140 of those. The file is now 19,017 bytes (~4,750 tokens), so that floor is
+roughly 2,600 tokens higher than measured.
 
 That tax costs **budget**, not **time** — a live turn reported `promptTokens 24111` while
 only **465** tokens were new, the other 23,646 served from the prompt cache. So the floor
 is paid once per session in prefill and every turn in headroom. At a 32k working window
 it left ~5.7k for conversation and compaction ran constantly; at 131k it is noise.
 
-The rules file was therefore trimmed to **rules only** — 8,540 bytes down to ~5,300
-(4,026 before it was reworded for correctness) — with its explanatory prose and CLI
-examples moved to the server runbook. Splitting instructions from explanation is what
-keeps the per-turn tax from crowding out the conversation; keeping those instructions
-*accurate* turned out to matter more than keeping them short.
+The rules file was therefore trimmed to **rules only** — 8,540 bytes down to 4,026,
+then ~5,300 after a correctness rewrite — with its explanatory prose and CLI examples
+moved to the server runbook. Splitting instructions from explanation is what keeps the
+per-turn tax from crowding out the conversation; keeping those instructions *accurate*
+turned out to matter more than keeping them short. The file has since grown back to
+**19,017 bytes (~4,750 tokens)** when the memory protocol, definition of done and skill
+rules were added: those rules are what stop an agent from claiming unverified work or
+inventing memory tools, so the extra tax is accepted deliberately.
 
 **The failure mode is drift between the two sides.** For a while the gateway's config
 declared 40,960 while the server still ran 32,768, because the manifest had been edited
@@ -647,6 +658,10 @@ send mail and read OneDrive, its refresh token sits at `~/.openclaw/outlook/toke
 on the volume, and the same CLI is reachable by the agent's exec tool, which bypasses any
 tool allowlist. Narrowing it means removing `Mail.Send` at the app registration, not
 editing instructions.
+
+Hosted MCP credentials are the same pattern at a smaller scale: the GitHub PAT, the Monday
+API key and the Notion token are referenced as `${...}` header substitutions and injected
+from the Secret, so they do not appear in the config, on the volume or in this document.
 
 ---
 
