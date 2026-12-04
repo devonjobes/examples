@@ -47,13 +47,8 @@ are illustrative.
 | **GPU** | AMD Radeon 890M iGPU (Strix Point, `gfx1150`), no dedicated VRAM — a 32 GiB aperture onto system RAM (~33 GiB usable) |
 | **Model** | gpt-oss-20b, MXFP4 quant (~11.3 GiB), served on llama.cpp **Vulkan** |
 | **Serving** | `llama-server` on :9090, OpenAI-compatible `/v1`, one slot, 131k window, 12k output reserve |
-<<<<<<< HEAD
-| **Agent** | OpenClaw Gateway (:18789): MCP for GitHub + search, a skill for Microsoft 365 |
-| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill  |
-=======
 | **Agent** | OpenClaw Gateway (:18789): MCP for GitHub, Notion and search, a skill for Microsoft 365 |
 | **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill (Google Workspace removed) |
->>>>>>> f6a792b (updated examples page)
 | **Memory** | 64 GB DDR5 SODIMM, two sticks (dual-channel; the host shipped with one) |
 | **Search** | Shared SearXNG + FlareSolverr stack behind one MCP service |
 | **Ingress** | k3s Traefik, one hostname, path split `/llm` and `/`, TLS from a private CA |
