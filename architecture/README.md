@@ -645,7 +645,7 @@ intended trade.
 | Pod | Non-root, read-only root filesystem, all capabilities dropped, no service account token, no host path |
 | Network policy | Written, but **not enforced** by the default CNI on stock k3s — treat as documentation until the CNI is verified |
 | Egress | Open, because plugin and tool installation needs package registries. A deny-by-default policy is documented but not applied |
-| Secrets at rest | Encrypted only if the cluster's secrets-encryption option is enabled |
+| Secrets at rest | k3s secret has encryption at rest enabled |
 | Agent guardrails | A workspace rule forbids installing software — a rule, not a sandbox |
 
 The most sensitive asset is the mailbox grant: the Microsoft 365 app registration can
