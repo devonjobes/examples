@@ -4,7 +4,7 @@ Local LLM/Kubernetes Example
 #### Purpose of architecture:
   Create a personal assistant to help keep family schedule synchronized, keep personal data private and to keep costs of LLM workflows affordable.
 #### End result:
-  Using an OpenClaw gateway as the harness/agent, the server is able to connect to all the services required, (Gmail, Gcal, WhatsApp, Outlook and Monday), to help keep the care schedule synchronized for parents and children. The only new cost added was the cost of the MiniForums AI mini-computer. No additional costs for ISP or power and no additional space needed to store servers or networking equipment because of small form factor. All personal data is kept locally on the server or inside the services connected to the server. Dedicated `bot` account allowcated to the server to ensure further data privacy. 
+  Using an OpenClaw gateway as the harness/agent, the server is able to connect to all the services required, (WhatsApp, Outlook and Notion), to help keep the care schedule synchronized for parents and children. The only new cost to family budget was the cost of the MiniForums "AI" micro-computer. No additional costs for ISP or power and no additional space needed to store servers or networking equipment because of micro-computer small form factor. All personal data is kept locally on the server or inside the services connected to the server. Dedicated `bot` account allowcated to the server to ensure further data privacy. 
   
 PowerShell Example
 --------
