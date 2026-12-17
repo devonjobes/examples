@@ -5,15 +5,7 @@
 This is an architecture note for a self-hosted LLM stack: a single machine running k3s,
 serving a quantized 20B model through llama.cpp on the GPU, plus the Hermes agent
 that uses that model and a shared web-search service. Everything — inference,
-search, the Webapp, certificates — stays on the LAN. The older OpenClaw agent is
-retained on its volume but scaled to zero.
-
-**Current revision (2026-12-16):** the running agent is Hermes Agent v1.0.4 in
-namespace `hermes`, with WhatsApp migrated, `<HOST>` routed to its Webapp, Outlook
-on the migrated Graph token, Notion on the local token-authenticated MCP server (the
-hosted OAuth flow fails inside Notion with `Invalid MCP state`), and OpenClaw retained
-at zero replicas. The Webapp is single-owner basic auth; OIDC is the only way to admit
-multiple login identities, and they would still act as the same owner.
+search, the Webapp, certificates — stays on the LAN.
 
 What the build demonstrates:
 
@@ -56,7 +48,7 @@ are illustrative.
 | **Model** | gpt-oss-20b, MXFP4 quant (~11.3 GiB), served on llama.cpp **Vulkan** |
 | **Serving** | `llama-server` on :9090, OpenAI-compatible `/v1`, two slots (`-np 2`), 131k window per slot (262k total), 12k answer reserve |
 | **Agent** | Hermes Agent v1.0.4 (:9120 Webapp, :8642 API): WhatsApp bridge, Webapp, Outlook skill, GitHub and SearXNG MCP, local Notion MCP |
-| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill (Google Workspace/Gmail removed; the Hermes image's default Google Gemini and Google Chat plugins are not configured) |
+| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill |
 | **Memory** | 64 GB DDR5 SODIMM, two sticks (dual-channel; the host shipped with one) |
 | **Search** | Shared SearXNG + FlareSolverr stack behind one MCP service |
 | **Ingress** | k3s Traefik, one hostname, path split `/llm` and `/`, TLS from a private CA |
@@ -110,8 +102,7 @@ Two facts drive the whole design:
 
 The Hermes agent also calls the model directly over
 `http://llama-cpp-vulkan.llama-cpp-vulkan.svc.cluster.local:9090/v1`; the ingress
-layer is not in that path. The retired `openclaw` namespace remains at zero replicas
-with its PVC and Service intact; it is not a runtime consumer any more.
+layer is not in that path.
 
 ### 2.1 Request paths
 
@@ -153,11 +144,7 @@ with its PVC and Service intact; it is not a runtime consumer any more.
 | `Secret` | `hermes-secrets`: model-provider key, GitHub token, Monday key, Webapp basic-auth values, Notion token; plus `hermes-outlook-token` |
 | `Secret` (TLS) | `hermes-tls`, a namespace-local copy of the `<HOST>` certificate |
 | `IngressRoute` ×2 | `websecure` for `/` excluding `/llm`; `web` → HTTPS redirect |
-| `NetworkPolicy` | None in this namespace; the old OpenClaw policy remains in the retired `openclaw` namespace |
-
-The **`openclaw`** namespace still exists for rollback: its Deployment is at zero, its
-image-refresh CronJob is suspended, its IngressRoutes are deleted and its 10 GiB PVC is
-retained. It is no longer an active consumer.
+| `NetworkPolicy` | None in this namespace |
 
 **`search`** — shared by the active consumers
 
@@ -167,7 +154,7 @@ retained. It is no longer an active consumer.
 | `Service` | `ClusterIP`, 3000 |
 | `ConfigMap` | Metasearch settings, JSON output enabled |
 | `Secret` | Metasearch secret (lives here, not in the consumer namespaces) |
-| `NetworkPolicy` | Port 3000 from `llama-cpp-vulkan` and `hermes` (the policy still names retired `openclaw`) |
+| `NetworkPolicy` | Port 3000 from `llama-cpp-vulkan` and `hermes` |
 
 ### 2.3 Resource envelope
 
@@ -218,7 +205,7 @@ private CA.**
 | D14 | **No speculative decoding** | Measured, not assumed: the EAGLE3 Q8 draft gave **7.15 t/s against 13.96** with only 9.2% draft acceptance. Generation here is bandwidth-bound, so the draft competes for the same bytes and low acceptance is a pure loss | EAGLE3 drafts shipped with the model; the build supports `draft-eagle3` |
 | D15 | **Rules-only identity and workspace instructions** | Hermes injects `SOUL.md` and `AGENTS.md` each turn. The migrated Hermes `AGENTS.md` is 4,640 bytes and `SOUL.md` 1,521 bytes; explanation remains in `LLAMA.md`. The earlier OpenClaw rules file grew to 19,017 bytes deliberately for its memory/definition-of-done protocol; the Hermes rewrite keeps the same rules in a shorter, tool-specific form. The OpenClaw live turn was measured at 24,111 prompt tokens with 465 new tokens | A prose-heavy rules file — reads better, costs budget on every request; copying OpenClaw-specific tool names into Hermes |
 | D16 | **Tools via MCP, procedures via skills** | MCP is kept for tool surfaces with typed schemas: GitHub (hosted, PAT), search (hosted SearXNG) and Notion (local stdio). Microsoft 365 remains a skill because its 40-odd Graph operations are better expressed as one documented CLI than as 40 schemas injected every turn. The Notion server moved from hosted OAuth to the local token server after Notion's hosted OAuth repeatedly failed with `Invalid MCP state`; the tool surface is 24 tools. Hermes's skill IDs and tool IDs are likewise distinct | Every integration as an MCP server — the removed `gog` server carried its own stdio bridge, keyring wrapper and init container; hosted Notion OAuth as the only path |
-| D17 | **Hermes replaces OpenClaw** | OpenClaw's SQLite state and plugin dependencies became unreliable enough that the migration cost was lower than continuing to repair it. The running image is `nousresearch/hermes-agent:v1.0.4` plus a thin layer for the existing Outlook skill (~3.36 GB); Webapp, WhatsApp bridge and MCP support are built in. OpenClaw is left at zero replicas with its PVC, Service and suspended refresh CronJob for rollback | Continuing to debug OpenClaw's SQLite/plugin stack; a from-scratch agent image; porting the old multi-agent WhatsApp routing (Hermes supports one agent per number) |
+| D17 | **Hermes replaces OpenClaw** | OpenClaw's SQLite state and plugin dependencies became unreliable enough that the migration cost was lower than continuing to repair it. The running image is `nousresearch/hermes-agent:v1.0.4` plus a thin layer for the existing Outlook skill (~3.36 GB); Webapp, WhatsApp bridge and MCP support are built in. |
 | D18 | **Single-owner Webapp authentication** | Hermes is explicitly single-owner: every authenticated browser sees the same chats, memory and tools. Username/password admits one account (`admin`, password in `hermes-secrets`); Nous Portal also admits one; self-hosted OIDC is the only multi-account provider, and all its accounts still act as the owner. Basic auth can be moved from the Kubernetes Secret to an scrypt hash in `config.yaml`, and OIDC can use a public PKCE client without a client secret. | Per-user accounts and permissions inside one Hermes profile; exposing the Webapp without a sign-in gate; using `admin` as the only long-term identity if multiple people need to sign in |
 | D19 | **Broad default plugin set on the Hermes image** | The official image auto-enabled 54 bundled plugins, including Google Gemini (`google`), Google Chat (`google_chat`) and browser-provider plugins. No Gmail or Google Workspace configuration was added; the Outlook skill remains the mail path. This broad default is accepted for now, and is larger than the pruned OpenClaw allowlist; future pruning must preserve the model provider, MCP and WhatsApp plugins | A minimal plugin set without an explicit allowlist; assuming the image's default plugins match the retired OpenClaw configuration |
 
