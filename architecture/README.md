@@ -1,11 +1,19 @@
 # Local LLM Stack on a Single Node
 
-**A 20B-class inference endpoint and an agent gateway on one small AMD host, behind one private-CA certificate.**
+**A 20B-class inference endpoint and a Hermes agent on one small AMD host, behind one private-CA certificate.**
 
 This is an architecture note for a self-hosted LLM stack: a single machine running k3s,
-serving a quantized 20B model through llama.cpp on the GPU, plus an agent gateway that
-uses that model and a shared web-search service. Everything — inference, search, the
-UI, certificates — stays on the LAN.
+serving a quantized 20B model through llama.cpp on the GPU, plus the Hermes agent
+that uses that model and a shared web-search service. Everything — inference,
+search, the Webapp, certificates — stays on the LAN. The older OpenClaw agent is
+retained on its volume but scaled to zero.
+
+**Current revision (2026-12-16):** the running agent is Hermes Agent v1.0.4 in
+namespace `hermes`, with WhatsApp migrated, `<HOST>` routed to its Webapp, Outlook
+on the migrated Graph token, Notion on the local token-authenticated MCP server (the
+hosted OAuth flow fails inside Notion with `Invalid MCP state`), and OpenClaw retained
+at zero replicas. The Webapp is single-owner basic auth; OIDC is the only way to admit
+multiple login identities, and they would still act as the same owner.
 
 What the build demonstrates:
 
@@ -46,19 +54,19 @@ are illustrative.
 | **Host** | Single-node k3s on Ubuntu Server LTS, one small AMD APU |
 | **GPU** | AMD Radeon 890M iGPU (Strix Point, `gfx1150`), no dedicated VRAM — a 32 GiB aperture onto system RAM (~33 GiB usable) |
 | **Model** | gpt-oss-20b, MXFP4 quant (~11.3 GiB), served on llama.cpp **Vulkan** |
-| **Serving** | `llama-server` on :9090, OpenAI-compatible `/v1`, one slot, 131k window, 12k output reserve |
-| **Agent** | OpenClaw Gateway (:18789): MCP for GitHub, Notion and search, a skill for Microsoft 365 |
-| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill (Google Workspace removed) |
+| **Serving** | `llama-server` on :9090, OpenAI-compatible `/v1`, two slots (`-np 2`), 131k window per slot (262k total), 12k answer reserve |
+| **Agent** | Hermes Agent v1.0.4 (:9120 Webapp, :8642 API): WhatsApp bridge, Webapp, Outlook skill, GitHub and SearXNG MCP, local Notion MCP |
+| **Productivity** | Outlook mail/calendar, OneDrive and Word through a Graph-backed skill (Google Workspace/Gmail removed; the Hermes image's default Google Gemini and Google Chat plugins are not configured) |
 | **Memory** | 64 GB DDR5 SODIMM, two sticks (dual-channel; the host shipped with one) |
 | **Search** | Shared SearXNG + FlareSolverr stack behind one MCP service |
 | **Ingress** | k3s Traefik, one hostname, path split `/llm` and `/`, TLS from a private CA |
 
 Two facts drive the whole design:
 
-1. **Inference never crosses the ingress layer.** The gateway calls the llama.cpp
+1. **Inference never crosses the ingress layer.** The Hermes agent calls the llama.cpp
    `ClusterIP` service directly over HTTP inside the cluster. Traefik and TLS exist
    only for humans and external API clients.
-2. **The GPU belongs to one namespace.** The gateway has no GPU access and no model
+2. **The GPU belongs to one namespace.** The agent has no GPU access and no model
    weights; it is a client of the model API.
 
 ---
@@ -73,16 +81,18 @@ Two facts drive the whole design:
                       ┌──────────────▼───────────────┐
                       │ Reverse proxy          :443  │
                       │  /llm/*  → llama-server:9090 │
-                      │  /       → gateway:18789     │
+                      │  /       → hermes:9120       │
                       └───────┬───────────────┬──────┘
-        namespace llama-cpp-vulkan                namespace openclaw
+        namespace llama-cpp-vulkan                namespace hermes
    ┌──────────────────────────▼─────────┐  ┌──▼─────────────────────────────────┐
-   │ Pod llama-cpp-vulkan-*             │  │ Pod openclaw-*                     │
+   │ Pod llama-cpp-vulkan-*             │  │ Pod hermes-*                       │
    │                                    │  │                                    │
-   │  llama-server :9090                │  │  gateway :18789 (UI + WS)          │
-   │   ├─ gpt-oss-20b on Vulkan0        │  │  outlook skill (exec)              │
-   │   └─ MCP client (stdio bridge)     │  │  github (remote MCP)               │
-   │                                    │  │  notion (remote MCP)               │
+   │  llama-server :9090                │  │  Hermes Webapp :9120 + API :8642   │
+   │   ├─ gpt-oss-20b on Vulkan0        │  │  WhatsApp bridge (Baileys)         │
+   │   └─ MCP client (stdio bridge)     │  │  outlook skill (exec)              │
+   │                                    │  │  github (remote MCP)               │
+   │                                    │  │  notion (local stdio MCP)          │
+   │                                    │  │  searxng (remote MCP)              │
    │                                    │  │  PVC <state dir> 10 GiB            │
    └─────────────────┬──────────────────┘  └─────────────────┬──────────────────┘
                      │                                       │
@@ -98,9 +108,10 @@ Two facts drive the whole design:
                └───────────────────────────────────────────────────┘
 ```
 
-The gateway also calls the model directly over
+The Hermes agent also calls the model directly over
 `http://llama-cpp-vulkan.llama-cpp-vulkan.svc.cluster.local:9090/v1`; the ingress
-layer is not in that path.
+layer is not in that path. The retired `openclaw` namespace remains at zero replicas
+with its PVC and Service intact; it is not a runtime consumer any more.
 
 ### 2.1 Request paths
 
@@ -109,11 +120,12 @@ layer is not in that path.
 | `https://<HOST>/llm/` | llama.cpp web UI (trailing slash required) | None |
 | `https://<HOST>/llm/v1` | OpenAI-compatible API base | None |
 | `https://<HOST>/llm/health` | `{"status":"ok"}` once the model is loaded | None |
-| `https://<HOST>/` | Agent Control UI | Gateway token |
+| `https://<HOST>/` | Hermes Webapp (sign-in gate) | Basic auth or OIDC |
 | `http://<HOST>/...` | Redirect to HTTPS | — |
 | `http://<NODE_IP>/llm/...` | Redirect to `https://<HOST>/llm/...` | — |
 | `http://llama-cpp-vulkan.llama-cpp-vulkan.svc:9090/v1` | In-cluster model API | None |
-| `http://127.0.0.1:18789/` | `port-forward` fallback for the UI | Gateway token |
+| `http://127.0.0.1:9120/` | `port-forward` fallback for the Webapp | Basic auth or OIDC |
+| `http://127.0.0.1:8642/health` | Hermes API health | None |
 
 
 ### 2.2 Cluster objects
@@ -130,20 +142,24 @@ layer is not in that path.
 | `IngressRoute` ×2 | `websecure` for `/llm`; `web` → HTTPS redirect |
 | `Middleware` ×4 | Trailing-slash fix, `/llm` strip, HTTPS redirect, IP redirect |
 
-**`openclaw`** — the agent namespace
+**`hermes`** — the agent namespace
 
 | Object | Notes |
 |---|---|
-| `Deployment` | 1 replica, `Recreate`; two init containers, one gateway container |
-| `PersistentVolumeClaim` | 10 GiB `local-path`, mounted at the agent state root |
-| `Service` | `ClusterIP`, 18789 |
-| `ConfigMap` | Gateway config + workspace rules, seeded **only when missing** |
-| `Secret` | Gateway token, model-provider key, GitHub token, Monday key, Notion token, backup passphrase |
-| `Secret` (TLS) | Router certificate for `<HOST>` (TLS secrets are namespace-scoped) |
-| `NetworkPolicy` | Only the ingress namespace may reach 18789 |
+| `Deployment` | 1 replica, `Recreate`; one seed init container, one Hermes container |
+| `PersistentVolumeClaim` | 10 GiB `local-path`, mounted at `/opt/data` |
+| `Service` | `ClusterIP`, 9120 (Webapp) and 8642 (API) |
+| `ConfigMap` | Seed only: `config.yaml`, `SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `TASKS.md`, `IDENTITY.md` |
+| `Secret` | `hermes-secrets`: model-provider key, GitHub token, Monday key, Webapp basic-auth values, Notion token; plus `hermes-outlook-token` |
+| `Secret` (TLS) | `hermes-tls`, a namespace-local copy of the `<HOST>` certificate |
 | `IngressRoute` ×2 | `websecure` for `/` excluding `/llm`; `web` → HTTPS redirect |
+| `NetworkPolicy` | None in this namespace; the old OpenClaw policy remains in the retired `openclaw` namespace |
 
-**`search`** — shared by both consumers
+The **`openclaw`** namespace still exists for rollback: its Deployment is at zero, its
+image-refresh CronJob is suspended, its IngressRoutes are deleted and its 10 GiB PVC is
+retained. It is no longer an active consumer.
+
+**`search`** — shared by the active consumers
 
 | Object | Notes |
 |---|---|
@@ -151,34 +167,37 @@ layer is not in that path.
 | `Service` | `ClusterIP`, 3000 |
 | `ConfigMap` | Metasearch settings, JSON output enabled |
 | `Secret` | Metasearch secret (lives here, not in the consumer namespaces) |
-| `NetworkPolicy` | Port 3000 from the two consumer namespaces only |
+| `NetworkPolicy` | Port 3000 from `llama-cpp-vulkan` and `hermes` (the policy still names retired `openclaw`) |
 
 ### 2.3 Resource envelope
 
 | Workload | Requests | Limits |
 |---|---|---|
 | `llama-server` | 12 GiB RAM, 8 CPU, 1 GPU | 26 GiB RAM, 12 CPU, 1 GPU |
-| `gateway` | 256 MiB, 100m | 3 GiB, 1 CPU |
+| `hermes` | 1 GiB, 300m | 4 GiB, 2 CPU |
 | `mcp-searxng` | 128 MiB, 100m | 512 MiB, 500m |
 | `searxng` | 256 MiB, 100m | 768 MiB, 1 CPU |
 | `flaresolverr` | 512 MiB, 500m | 1536 MiB, 1 CPU |
 
-The gateway runs under a V8 heap cap well below its container limit, because heavy CLI
-commands share the same cgroup: raising the memory limit is the correct fix for
-pressure, not raising the heap.
+The Hermes container's 4 GiB limit covers the Python gateway, WhatsApp bridge, Webapp
+and MCP subprocesses. The earlier OpenClaw gateway used a V8 heap cap below its
+container limit; that tuning no longer applies. The Hermes image is ~3.36 GB, much
+larger than the OpenClaw slim image because the official image bundles its browser and
+runtime dependencies.
 
 The llama limit has the same shape but a different trap: it must clear the **peak** GPU
-footprint, not the idle one. At 131k the server idled at 14.8 GiB but peaked at
-**19.93 GiB** during a single short completion, which `OOMKilled` it under the
-old 20 GiB limit. Idle `mem_info_gtt_used` understates the requirement; sample it while
-generating.
+footprint, not the idle one. The 14.8 GiB idle / **19.93 GiB** peak figures were measured
+with a single 131k slot and caused an `OOMKilled` under the old 20 GiB limit. The live
+server now runs `-np 2`, so it reserves two 131k KV caches while sharing the weights;
+the 26 GiB limit is the guard. Idle `mem_info_gtt_used` understates the requirement;
+sample it while generating.
 
 ---
 
 ## 3. Decisions and why
 
 The system converged on: **single-node k3s, Vulkan rather than ROCm, gpt-oss-20b rather
-than a dense 14B, the gateway in its own namespace, path routing on one hostname, and a
+than a dense 14B, the agent in its own namespace, path routing on one hostname, and a
 private CA.**
 
 | # | Decision | Why | Rejected |
@@ -187,18 +206,21 @@ private CA.**
 | D2 | Abandon Ollama | Its runtime filters this iGPU out of the GPU path; older releases could not pull current models; forcing the Vulkan backend hung or produced zero tokens | Vendor workaround environment variables — none survived |
 | D3 | llama.cpp with the **Vulkan** backend | ROCm on this APU was slow and needed unofficial overrides; Vulkan uses the host RADV stack, needs only the DRM device nodes, and cut the image from ~22 GB to ~821 MB | ROCm build — worked, but slow and heavy |
 | D4 | **gpt-oss-20b MXFP4** as the served model | ~11.3 GiB fits the 26 GiB container and the 32 GiB GPU aperture with room for the model's full 131k context; MXFP4 is the model's native quant; its chat template carries reasoning effort and tool calls | Dense Qwen3-14B (~4.6 t/s); Qwen3-30B-A3B (18.6 GB, failed to load); Gemma-26B-A4B (evaluated) |
-| D5 | One slot, 131k context, `--jinja`, low reasoning effort | One GPU, one model; a single slot keeps latency predictable and stops background title generation from competing with real work. The chat template requires `--jinja`, and reasoning effort is passed as a template argument | Multiple slots — more KV cache and queueing, no throughput win on one iGPU |
-| D6 | **No browser in the stack** | The headless-browser sidecar and its MCP bridge were removed: bare headless shells are blocked by most sites, the reduced tool surface was three verbs, llama.cpp discards image parts of tool results, and the model is text-only. Page text comes from the search server's URL-read tool, which needs no browser | Chromium sidecars; Chromium inside the gateway image |
-| D7 | Gateway in its own namespace | Isolation boundary: only the UI is published, the service stays `ClusterIP`, and the model is reached across namespaces by DNS | Same-pod variant — kept as a reference only, never run alongside |
-| D8 | Path routing: UI at `/`, model at `/llm` | One hostname, one certificate, no extra DNS names. `/llm` is stripped because the server has no prefix support; the gateway router excludes `/llm` instead of stripping it | Subdomains (more DNS/cert work); a `/bot` prefix (removed) |
+| D5 | Two slots, 131k context each, `--jinja`, low reasoning effort | Two 131k slots fit after the GPU ceiling was raised, and the second slot keeps background, WhatsApp and utility work from queueing behind a long chat. The chat template requires `--jinja`, and reasoning effort is passed as a template argument | One slot — safer, but it serialised chat and utility traffic; four slots — more KV cache for no throughput gain on one iGPU |
+| D6 | **No browser in the model path; the Hermes image ships one** | The headless-browser sidecar and its MCP bridge were removed from the llama pod: bare headless shells are blocked by most sites, the reduced tool surface was three verbs, llama.cpp discards image parts of tool results, and the model is text-only. Page text still comes from the search server's URL-read tool. The replacement Hermes image is broader and ships Chromium plus browser-provider plugins by default; the model remains text-only, so this is an accepted image-size and tool-surface cost, not a return to browser-driven page reads | Chromium sidecars in the model pod; a browser-dependent read path |
+| D7 | Agent in its own namespace | Isolation boundary: only the Webapp is published, the service stays `ClusterIP`, and the model is reached across namespaces by DNS | Same-pod variant — kept as a reference only, never run alongside |
+| D8 | Path routing: Hermes at `/`, model at `/llm` | One hostname, one certificate, no extra DNS names. `/llm` is stripped because the server has no prefix support; the Hermes router excludes `/llm` instead of stripping it | Subdomains (more DNS/cert work); a `/bot` prefix (removed) |
 | D9 | Private CA for a `.local` name | Public CAs cannot issue for `.local` (reserved for mDNS) and no public validation method applies; a private root trusted once per client is the practical browser-trusted option | ACME/Let's Encrypt (not issuable); DNS-01 on a public zone (rolled back by choice); public-IP cert (needs a public IP, 6-day lifetime); plain self-signed (browser warnings) |
-| D10 | Local model primary; hosted models for fallback, vision and utility | Keeps normal chat and tool use on the LAN and the GPU; hosted models only handle images, titles and failover. There is no difficulty router — "think harder" is a deliberate model switch | A second local model — would queue on the single slot |
-| D11 | **Microsoft 365 replaces Google Workspace**, through the `outlook-calendar` skill, plus a WhatsApp channel | One Graph app registration (`MSGRAPH_CLIENT_ID`/`TENANT_ID`) covers mail, calendar, OneDrive and Word, so a single token replaces a CLI-plus-MCP pair. The skill is a documented CLI surface (`calendar.mjs`) behind exec; WhatsApp stays a native channel with DM pairing and an open group policy | The `gog` Google Workspace CLI/MCP pair (removed — Gmail/Drive/Docs/Sheets are gone); hosted Google MCP preview |
-| D12 | Config lives on the volume after first boot | The gateway can be reconfigured from the UI without losing state; the ConfigMap is a seed, not a live source | Treating the ConfigMap as authoritative — changes are silently ignored after first boot |
+| D10 | Local model primary; hosted models for fallback, vision and utility | Keeps normal chat and tool use on the LAN and the GPU; hosted models only handle images, titles and failover. There is no difficulty router — "think harder" is a deliberate model switch | A second local model — the two slots are already used by the primary model and background traffic |
+| D11 | **Microsoft 365 replaces Google Workspace**, through the `outlook-calendar` skill; WhatsApp is a Hermes bridge channel | One Graph app registration (`MSGRAPH_CLIENT_ID`/`TENANT_ID`) covers mail, calendar, OneDrive and Word, so a single token replaces a CLI-plus-MCP pair. The skill is a documented CLI surface (`calendar.mjs`) behind exec. WhatsApp uses Hermes's built-in Baileys bridge: two allowlisted DM numbers, two allowlisted groups, mention gating, and one owner per number. Google Workspace/Gmail stays removed; the Hermes image's default Google Gemini and Google Chat plugins are present but not configured as Gmail | The `gog` Google Workspace CLI/MCP pair (removed); hosted Google MCP preview; OpenClaw's per-group multi-agent routing (not supported on one Hermes WhatsApp session) |
+| D12 | Config lives on the volume after first boot | Hermes keeps `config.yaml`, `SOUL.md`, `AGENTS.md`, `memories/` and its sessions on the `/opt/data` PVC. The ConfigMap seeds those files only when missing; edits through the Webapp or CLI land on the PVC. Deliberate reseeds discard WhatsApp credentials and MCP tokens, so the seed remains a first-boot input, not a live source | Treating the ConfigMap as authoritative — changes are ignored after first boot; re-seeding over a live PVC |
 | D13 | **One shared search stack** | Both consumers are MCP clients of one service: one metasearch config, one result cache, and one renderer/solver (the expensive part). Decoupled from the GPU pod's 12 GB model reloads | Two sets of sidecars; calling into the GPU pod's own search sidecar, which coupled search availability to model restarts |
 | D14 | **No speculative decoding** | Measured, not assumed: the EAGLE3 Q8 draft gave **7.15 t/s against 13.96** with only 9.2% draft acceptance. Generation here is bandwidth-bound, so the draft competes for the same bytes and low acceptance is a pure loss | EAGLE3 drafts shipped with the model; the build supports `draft-eagle3` |
-| D15 | **Rules-only workspace instructions** | `AGENTS.md` is injected every turn, so explanation was moved to `LLAMA.md`: 8,540 → 4,026 bytes, then ~5,300 after a correctness rewrite; the memory protocol and definition of done later grew it to 19,017 bytes, deliberately. Verified with a live turn: 24,111-token prompt, 465 new tokens | A prose-heavy rules file — reads better, costs budget on every request |
-| D16 | **Tools via MCP, procedures via skills** | MCP is kept for tool surfaces with typed schemas (GitHub, Notion, search); Microsoft 365 is a skill because its 40-odd Graph operations are better expressed as one documented CLI than 40 schemas injected every turn. The cost is real: a skill id is not a tool id, so `dispatch_action` answers "This id names a skill" | Every integration as an MCP server — the removed `gog` server carried its own stdio bridge, keyring wrapper and init container |
+| D15 | **Rules-only identity and workspace instructions** | Hermes injects `SOUL.md` and `AGENTS.md` each turn. The migrated Hermes `AGENTS.md` is 4,640 bytes and `SOUL.md` 1,521 bytes; explanation remains in `LLAMA.md`. The earlier OpenClaw rules file grew to 19,017 bytes deliberately for its memory/definition-of-done protocol; the Hermes rewrite keeps the same rules in a shorter, tool-specific form. The OpenClaw live turn was measured at 24,111 prompt tokens with 465 new tokens | A prose-heavy rules file — reads better, costs budget on every request; copying OpenClaw-specific tool names into Hermes |
+| D16 | **Tools via MCP, procedures via skills** | MCP is kept for tool surfaces with typed schemas: GitHub (hosted, PAT), search (hosted SearXNG) and Notion (local stdio). Microsoft 365 remains a skill because its 40-odd Graph operations are better expressed as one documented CLI than as 40 schemas injected every turn. The Notion server moved from hosted OAuth to the local token server after Notion's hosted OAuth repeatedly failed with `Invalid MCP state`; the tool surface is 24 tools. Hermes's skill IDs and tool IDs are likewise distinct | Every integration as an MCP server — the removed `gog` server carried its own stdio bridge, keyring wrapper and init container; hosted Notion OAuth as the only path |
+| D17 | **Hermes replaces OpenClaw** | OpenClaw's SQLite state and plugin dependencies became unreliable enough that the migration cost was lower than continuing to repair it. The running image is `nousresearch/hermes-agent:v1.0.4` plus a thin layer for the existing Outlook skill (~3.36 GB); Webapp, WhatsApp bridge and MCP support are built in. OpenClaw is left at zero replicas with its PVC, Service and suspended refresh CronJob for rollback | Continuing to debug OpenClaw's SQLite/plugin stack; a from-scratch agent image; porting the old multi-agent WhatsApp routing (Hermes supports one agent per number) |
+| D18 | **Single-owner Webapp authentication** | Hermes is explicitly single-owner: every authenticated browser sees the same chats, memory and tools. Username/password admits one account (`admin`, password in `hermes-secrets`); Nous Portal also admits one; self-hosted OIDC is the only multi-account provider, and all its accounts still act as the owner. Basic auth can be moved from the Kubernetes Secret to an scrypt hash in `config.yaml`, and OIDC can use a public PKCE client without a client secret. | Per-user accounts and permissions inside one Hermes profile; exposing the Webapp without a sign-in gate; using `admin` as the only long-term identity if multiple people need to sign in |
+| D19 | **Broad default plugin set on the Hermes image** | The official image auto-enabled 54 bundled plugins, including Google Gemini (`google`), Google Chat (`google_chat`) and browser-provider plugins. No Gmail or Google Workspace configuration was added; the Outlook skill remains the mail path. This broad default is accepted for now, and is larger than the pruned OpenClaw allowlist; future pruning must preserve the model provider, MCP and WhatsApp plugins | A minimal plugin set without an explicit allowlist; assuming the image's default plugins match the retired OpenClaw configuration |
 
 ### 3.1 Why this host
 
@@ -319,8 +341,8 @@ Design notes that matter on a rebuild:
 | Choice | Reason |
 |---|---|
 | All layers offloaded (`-ngl 99`) | The model must sit entirely in GPU-addressed memory |
-| One slot | Predictable latency; no queueing between chat, tools and background jobs |
-| 131k context | Matches the gateway's declared window; see [4.3](#43-the-gpu-memory-ceiling) and [5.2](#52-context-budget) |
+| Two slots (`-np 2`) | The GPU ceiling now fits two 131k slots; the second gives background, WhatsApp and utility traffic somewhere to run while a chat is in flight |
+| 131k context per slot | Matches Hermes's declared window; see [4.3](#43-the-gpu-memory-ceiling) and [5.2](#52-context-budget) |
 | Batch and micro-batch 512 | Fastest prompt processing observed on this iGPU |
 | Jinja templates + reasoning-effort argument | The model's chat template carries reasoning effort and tool calls; without it, tool use degrades |
 | Sampling: temperature 1.0, top-p 1.0, top-k off | The model's recommended sampling |
@@ -367,10 +389,11 @@ not a reservation: it does not take memory at boot, it just lets TTM hand out up
 much.
 
 Cost, measured rather than estimated: each step of 32k tokens adds 0.85–1.0 GiB, about
-**30 KiB per token**. At the full 131k the GPU holds 14.8 GiB (13.4 GiB of GTT plus
+**30 KiB per token**. At one full 131k slot the GPU holds 14.8 GiB (13.4 GiB of GTT plus
 1.4 GiB of the 2 GiB firmware carve-out), and the server still reports **18,634 MiB free**
-of its 33,792 MiB budget. Loading the whole window takes about five seconds when the
-model file is in page cache.
+of its 33,792 MiB budget. The live server now reserves two 131k slots and shares the
+weights; the extra KV cache fits under the raised ceiling. Loading the whole window takes
+about five seconds when the model file is in page cache.
 
 Read the total from the server, not from `vulkaninfo`: the driver splits the budget
 across two heaps, and llama.cpp sums them. Querying before the ceiling was raised showed
@@ -395,94 +418,106 @@ scheduling problem.
 `strategy: Recreate` is the honest setting for a single-GPU workload: the old pod
 terminates, the new one loads in its place. The cost is a gap equal to the model load —
 seconds when the file is in page cache, about 20 s cold — which is the right trade for a
-single-slot service.
+single GPU serving two slots.
 
 ---
 
-## 5. Agent gateway design
+## 5. Hermes agent design
 
-The gateway is one replica — two gateways must never share the state directory — on a
-10 GiB node-local volume, with a non-root, read-only root filesystem and no service
-account token. `/tmp` is the only writable path, supplied by an `emptyDir`.
+The agent is Hermes Agent v1.0.4, one replica (`Recreate`) on a 10 GiB node-local
+volume mounted at `/opt/data`. The official image starts as root, performs its
+ownership/setup pass, and runs the gateway and Webapp under s6; the pod has a
+writable root filesystem and the default service-account token. That is less
+hardened than the retired OpenClaw pod, which ran non-root, read-only and without a
+service-account token, and it is the main security regression of the replacement.
+The image is `nousresearch/hermes-agent:v1.0.4` plus the Outlook skill; state,
+secrets, pairing and MCP tokens live on the PVC.
+
+Hermes serves the Webapp on `:9120` behind a sign-in gate and the API on `:8642`.
+Sign-in is currently basic auth with one `admin` account; OIDC is the only provider
+that can admit multiple identities, and all identities still act as the same owner.
 
 ### 5.1 Init ordering
 
-Two init containers, in order, because each depends on the previous:
+There is one init container. It seeds the Hermes home from the generated ConfigMap
+**only when each file is missing**:
 
-1. **Ownership repair.** The local-path provisioner creates the volume root
-   root-owned. The gateway's plugin and CLI paths require the unprivileged UID to own
-   the state root, so this chowns it, repairs stray root-owned files left by one-off
-   pods, and sets a restrictive mode.
-2. **Config seed.** Copies the gateway config and workspace rules from the ConfigMap
-   **only if missing**, then prepares the writable `/tmp` subdirectory.
+- `config.yaml`, `SOUL.md`, `AGENTS.md`, `TASKS.md`, `IDENTITY.md`;
+- `USER.md` and `MEMORY.md` into `memories/`;
+- the Microsoft Graph token from the `hermes-outlook-token` Secret into
+  `outlook/token.json`;
+- ownership of `/opt/data` to the `hermes` uid (10000).
 
-The Microsoft 365 skill is not installed by an init container: it is a directory of
-scripts in the agent's skills path, with its Graph token at
-`~/.openclaw/outlook/token.json` on the volume. The Google path needed a third init
-container to download a CLI binary and write a keyring password; a skill that calls
-`node` needs neither.
+The Microsoft 365 skill is not installed by an init container: it is baked into the
+image under `/opt/hermes/skills/productivity/outlook-calendar`, with its Graph token
+at `/opt/data/outlook/token.json` on the volume. The Outlook skill still uses the
+legacy `OPENCLAW_CONFIG_DIR` environment variable for that state directory; the
+Deployment sets it to `/opt/data`.
 
-One lesson survived that removal: **the container environment does not propagate to
-child processes the agent spawns.** Any CLI a skill wraps must set its own `HOME` and
-auth path, or it falls back to the read-only image layer and dies with a permission
-error.
+One lesson from the OpenClaw-era skill work still applies under Hermes: **the
+container environment does not propagate to child processes the agent spawns.** Any
+CLI a skill wraps must set its own `HOME` and auth path, or it falls back to the image
+layer and dies with a permission error.
 
 ### 5.2 Context budget and the static floor
 
-The server's `-c` is a capability ceiling; the gateway's `contextWindow` is the working
-set it fills before compacting. The gateway reserves its `maxTokens` out of whatever it
-is given:
+The llama.cpp server's `-c 262144` is split across `-np 2`, so each slot is 131,072.
+Hermes declares `model.context_length: 131072`. The OpenClaw-era gateway explicitly
+subtracted `maxTokens: 12288`; Hermes has no matching field in this config, but the
+model still needs output headroom, so the practical prompt target remains about
+118,784 tokens per slot:
 
 ```
-prompt budget = min(server -c, gateway contextWindow) − maxTokens
-              = min(131072, 131072) − 12288 = 118784
+per-slot prompt target ≈ 131072 − 12288 = 118784
 ```
 
-The original split left the prompt budget a few thousand tokens short of a typical
-tool-heavy turn, so turns ran in compaction mode and tool results could be dropped
-before the model saw them — which presents as "the page came back empty" even though
-the fetch succeeded. Both numbers moved together: to 40,960 in the config, then to
-65,536, and finally to the model's full 131,072 once both GPU knobs were set.
+The original OpenClaw split left the prompt budget a few thousand tokens short of a
+typical tool-heavy turn, so turns ran in compaction mode and tool results could be
+dropped before the model saw them — which presents as "the page came back empty" even
+though the fetch succeeded. Both numbers moved together: to 40,960 in the config,
+then to 65,536, and finally to the model's full 131,072 once both GPU knobs were set.
 
 | Setting | Original | Now | Role |
 |---|---|---|---|
-| Server context | 32,768 | **131,072** | What the server allocates |
-| Gateway context window | 32,768 | **131,072** | What a turn may fill |
-| Gateway max output tokens | 8,192 | 12,288 | Output reserve |
-| Prompt budget | 24,576 | 118,784 | What compaction targets |
+| Server allocation | 32,768 | **262,144 total / 131,072 per slot** | What the server allocates across `-np 2` |
+| Agent context window | 32,768 | **131,072** | What a Hermes turn may fill |
+| Answer headroom | 8,192 | ~12,288 | The OpenClaw `maxTokens` reserve, kept as the observed target |
+| Prompt target | 24,576 | ~118,784 | What compaction works against |
 
 **Every turn carries a fixed tax before any conversation.** System prompt, tool catalog
-and workspace rules are sent on each request. Measured on a fresh session when the rules
-file was 8,540 bytes, a one-word message produced an **18,805-token** prompt; `AGENTS.md`
-alone was 2,140 of those. The file is now 19,017 bytes (~4,750 tokens), so that floor is
-roughly 2,600 tokens higher than measured.
+and identity/rules are sent on each request. The current Hermes home has a 4,640-byte
+`AGENTS.md` and a 1,521-byte `SOUL.md`; the image's default plugin set (54 enabled) and
+the GitHub, SearXNG and Notion MCP surfaces add the tool-catalog portion. The old
+OpenClaw measurements — a 19,017-byte rules file, 18,805-token and 24,111-token prompt
+samples — are historical and are not the current floor.
 
-That tax costs **budget**, not **time** — a live turn reported `promptTokens 24111` while
-only **465** tokens were new, the other 23,646 served from the prompt cache. So the floor
-is paid once per session in prefill and every turn in headroom. At a 32k working window
-it left ~5.7k for conversation and compaction ran constantly; at 131k it is noise.
+That tax costs **budget**, not **time**: a live OpenClaw turn reported `promptTokens
+24111` while only **465** tokens were new, the other 23,646 served from the prompt
+cache. So the floor is paid once per session in prefill and every turn in headroom. At
+a 32k working window it left ~5.7k for conversation and compaction ran constantly; at
+131k it is noise.
 
-The rules file was therefore trimmed to **rules only** — 8,540 bytes down to 4,026,
-then ~5,300 after a correctness rewrite — with its explanatory prose and CLI examples
-moved to the server runbook. Splitting instructions from explanation is what keeps the
-per-turn tax from crowding out the conversation; keeping those instructions *accurate*
-turned out to matter more than keeping them short. The file has since grown back to
-**19,017 bytes (~4,750 tokens)** when the memory protocol, definition of done and skill
-rules were added: those rules are what stop an agent from claiming unverified work or
-inventing memory tools, so the extra tax is accepted deliberately.
+The rules were rewritten for Hermes's actual tool names rather than copied from
+OpenClaw's tool-specific instructions. Splitting instructions from explanation still
+matters, and keeping the instructions accurate matters more than keeping them short:
+the memory protocol, definition of done and secret-handling rules stay in the short
+Hermes `AGENTS.md` because they stop the agent from claiming unverified work or
+probing credentials. The broad default plugin set is the new fixed tax; it is the
+main reason to prune plugins rather than shorten the rules.
 
-**The failure mode is drift between the two sides.** For a while the gateway's config
-declared 40,960 while the server still ran 32,768, because the manifest had been edited
-and never applied. The gateway then budgeted 34,816 and sent prompts the server silently
-truncated; the real budget was 26,624. The number that matters is
-`min(server, gateway) − maxTokens`, so both sides change in the same pass, and the check
-afterwards is the server's own `n_ctx_slot`, not the config file.
+**The failure mode is drift between the two sides.** For a while the OpenClaw gateway's
+config declared 40,960 while the server still ran 32,768, because the manifest had been
+edited and never applied. The gateway then budgeted 34,816 and sent prompts the server
+silently truncated; the real budget was 26,624. The number that matters is
+`min(server, agent) − answer headroom`, so both sides change in the same pass, and the
+check afterwards is the server's own `n_ctx_slot`, not the config file.
 
-**The gateway now runs the full 131k window.** That is a deliberate reversal: at a 32k
-working set the agent compacted constantly and lost tool results mid-task, and the extra
-room is worth the latency. The output reserve moved to 12,288 at the same time — a
-tool-calling turn has to fit its reasoning *and* the tool-call JSON inside one response,
-and at 6,144 a long automation spec was being cut mid-call.
+**The agent now runs the full 131k per-slot window.** That is a deliberate reversal: at
+a 32k working set the OpenClaw agent compacted constantly and lost tool results
+mid-task, and the extra room is worth the latency. The OpenClaw gateway's output
+reserve was moved to 12,288 at the same time; Hermes no longer exposes that as a
+`maxTokens` field, but a tool-calling turn still needs room for its reasoning *and* its
+tool-call JSON inside one response.
 
 Prompt length is paid twice: once in prefill before the first token, and again in
 attention on every generated token. Measured on this host:
@@ -517,39 +552,31 @@ server rather than in the prompt.
 | Chat, tools, general work | Local `gpt-oss-20b` | Primary; on the LAN, on the GPU |
 | Failure / overflow | Hosted large model | Fallbacks run only when the primary errors |
 | Images, screenshots, PDFs | Hosted vision model | Automatic when the active model is text-only |
-| Titles, narration, small tasks | Hosted small model | Deliberate: with one local slot, utility traffic would queue behind real work |
+| Titles, narration, small tasks | Hosted small model | Deliberate: utility traffic stays off the local slots |
 
 There is no difficulty-based router. Deeper reasoning is a deliberate model switch, and
 vision is routed automatically because the local model has no projector.
 
 ### 5.4 Configuration is state
 
-The seed only applies when the file is missing. After first boot the volume copy is
+The seed only applies when each file is missing. After first boot the volume copy is
 authoritative:
 
-- changes made through the UI survive restarts;
-- editing the ConfigMap alone changes nothing — including bind mode, allowed origins,
-  trusted proxies, providers, channels, MCP servers and agents.
+- changes made through the Webapp, CLI or agent survive restarts;
+- editing the seed ConfigMap alone changes nothing — including the Webapp URL,
+  trusted proxies, model providers, channels, MCP servers and identity files.
 
-Workspace instruction files have a second layer on top of that: they are also stored as a
-snapshot in the gateway's state database, which is imported over the file at startup. A
-file edited on disk, or deleted and re-seeded from the ConfigMap, is therefore replaced by
-the snapshot on the next boot — with the edited copy kept as `.bak`. Writes must go
-through the gateway (the agent's file tools, or the UI's Files panel) so both copies move
-together.
-
-That is a good property (no lost UI edits) with a sharp edge (a "config change" that
-appears to do nothing). Deliberate reseeds discard UI changes and **drop plugin
-registrations**, which live in the config, while extension code and channel pairings
-survive on the volume. For a single key, editing the volume copy in place is the
-lower-risk path.
+Hermes does not have the OpenClaw workspace-snapshot layer in its state database: the
+identity/rules files on the PVC are loaded directly. Deliberate reseeds still discard
+WhatsApp credentials and MCP OAuth/token state, so the seed is a first-boot input, not
+an update mechanism. For a single key, editing the volume copy is the lower-risk path.
 
 ### 5.5 Trusted proxies
 
-Traffic arrives from the ingress controller inside the cluster's pod network, and the
-service load balancer rewrites external clients to a single in-cluster source address.
-The gateway therefore trusts the pod CIDR and falls back to the forwarded client
-address; without that, it rejects requests as unattributed rather than serving them.
+Traffic arrives from Traefik inside the cluster's pod network. The Hermes Webapp trusts
+the pod CIDR (`dashboard.trusted_proxies: ["10.42.0.0/24"]`) so it accepts
+`X-Forwarded-Proto` and `X-Forwarded-For`; without that, secure-cookie handling,
+password-login rate limits and audit IPs see the proxy instead of the client.
 
 ---
 
@@ -557,10 +584,10 @@ address; without that, it rejects requests as unattributed rather than serving t
 
 ### 6.1 One hostname, path split
 
-A single hostname and a single certificate serve both the UI and the model:
+A single hostname and a single certificate serve both the Hermes Webapp and the model:
 
 - `/llm` → model service, after the prefix is stripped;
-- everything else → gateway, unchanged, including assets and WebSocket.
+- everything else → Hermes Webapp on `:9120`, unchanged, including assets and WebSocket.
 
 Two routing details are load-bearing rather than cosmetic:
 
@@ -569,7 +596,7 @@ Two routing details are load-bearing rather than cosmetic:
   its own asset and API requests hit the host root and the page renders blank. A
   redirect middleware rewrites bare `/llm` to `/llm/`. The regex matches only the bare
   path, so API traffic is untouched.
-- **The gateway router must exclude `/llm`.** Because it adds no strip rule, a plain
+- **The Hermes router must exclude `/llm`.** Because it adds no strip rule, a plain
   catch-all would swallow the model path.
 
 ### 6.2 Why a private CA
@@ -602,7 +629,8 @@ other pods, which edge auth does not.
 
 Search started life as a sidecar in the GPU pod, which coupled search availability to
 model restarts and duplicated the expensive component. It is now one stack for the
-cluster, consumed by both namespaces as ordinary MCP clients:
+cluster, consumed by the active `llama-cpp-vulkan` and `hermes` namespaces as ordinary
+MCP clients (the retired `openclaw` namespace is still named in the policy):
 
 | Container | Role |
 |---|---|
@@ -611,8 +639,8 @@ cluster, consumed by both namespaces as ordinary MCP clients:
 | Renderer/solver | Renders JavaScript pages and clears challenge pages for URL reads |
 
 The two supporting containers run as native sidecars, so the MCP server starts only
-after both are healthy. The pod is addressable, but the policy admits only the two
-consumer namespaces.
+after both are healthy. The pod is addressable, but the policy admits only the active
+consumer namespaces (plus the retired OpenClaw entry).
 
 Details that are easy to get wrong, and cost real debugging time:
 
@@ -630,8 +658,8 @@ Details that are easy to get wrong, and cost real debugging time:
   restarting the consumer pod, not just the search pod.
 
 The cost of sharing is one common failure mode: while the search pod is unhealthy, both
-consumers lose search — but the model and the gateway keep running. That was the
-intended trade.
+active consumers lose search — but the model and the Hermes agent keep running. That
+was the intended trade.
 
 ---
 
@@ -641,22 +669,24 @@ intended trade.
 |---|---|
 | Transport | TLS from a private CA on the ingress path; plain HTTP inside the cluster |
 | Model endpoint | **Unauthenticated** — TLS encrypts the hop, not the caller |
-| Agent UI | Gateway token only; a stolen token is a compromised pod, since the agent can execute commands in its container |
-| Pod | Non-root, read-only root filesystem, all capabilities dropped, no service account token, no host path |
-| Network policy | Written, but **not enforced** by the default CNI on stock k3s — treat as documentation until the CNI is verified |
+| Agent UI | Hermes Webapp sign-in gate: basic auth with one `admin` account (or self-hosted OIDC). Any authenticated browser acts as the owner and can execute commands in the container |
+| Pod | Hermes official image starts as root and drops to uid 10000; writable root filesystem and the default service-account token. The pod has no hostPath and no GPU |
+| Network policy | The `hermes` namespace has no NetworkPolicy yet; the search policy admits it. Policies are **not enforced** by the default CNI on stock k3s — treat them as documentation until the CNI is verified |
 | Egress | Open, because plugin and tool installation needs package registries. A deny-by-default policy is documented but not applied |
 | Secrets at rest | k3s secret has encryption at rest enabled |
 | Agent guardrails | A workspace rule forbids installing software — a rule, not a sandbox |
 
 The most sensitive asset is the mailbox grant: the Microsoft 365 app registration can
-send mail and read OneDrive, its refresh token sits at `~/.openclaw/outlook/token.json`
-on the volume, and the same CLI is reachable by the agent's exec tool, which bypasses any
-tool allowlist. Narrowing it means removing `Mail.Send` at the app registration, not
-editing instructions.
+send mail and read OneDrive, its refresh token sits at `/opt/data/outlook/token.json`
+on the Hermes volume, and the same CLI is reachable by the agent's exec tool, which
+bypasses any tool allowlist. Narrowing it means removing `Mail.Send` at the app
+registration, not editing instructions.
 
-Hosted MCP credentials are the same pattern at a smaller scale: the GitHub PAT, the Monday
-API key and the Notion token are referenced as `${...}` header substitutions and injected
-from the Secret, so they do not appear in the config, on the volume or in this document.
+MCP credentials use the same Secret-backed pattern at a smaller scale: the GitHub PAT
+and Monday API key are header substitutions, and the Notion integration token is passed
+to the local stdio server from `hermes-secrets`. None appears in the config or this
+document. The Notion token is a valid integration token rather than a hosted OAuth
+grant; rotate it in Notion if it is ever exposed and update the Secret.
 
 ---
 
@@ -673,10 +703,10 @@ is not arbitrary: several steps fail confusingly if run out of sequence.
 | 3 | **Host identity** — publish a stable `.local` name over mDNS, pinned to the LAN interface; open 80/443 and the mDNS port | The name resolves to the LAN address, not a cluster address |
 | 4 | **k3s** — write the config before installing: keep Traefik and the service load balancer, set kubeconfig mode, optional node labels; optionally enable secrets encryption | Node ready, load balancer has the node IP, local-path storage class present |
 | 5 | **Model** — place the GGUF on the host model directory; the init container will also fetch it | File size matches the expected bytes |
-| 6 | **Image** — build the Vulkan + Node image, import it into containerd (no registry), prove GPU visibility from the image itself | The image lists `Vulkan0` with the iGPU |
-| 7 | **Foundations** — three namespaces; the search secret in the search namespace; gateway secrets; private CA and one leaf pushed into **both** namespaces | Both TLS secrets present before any route is applied |
-| 8 | **Workloads** — search first, then the model (wait for the load), then the gateway | Search pod healthy; `/health` returns ok; gateway ready |
-| 9 | **First boot** — set provider, MCP servers and channels; register the Microsoft 365 app and complete the device-code auth so the Graph token lands on the volume; understand that the volume wins afterwards | A prompt is answered by the local model; the skill's `whoami` returns `ok` |
+| 6 | **Images** — build the Vulkan + Node model image, import it and the Hermes image into containerd (no registry); prove GPU visibility from the model image | The model image lists `Vulkan0` with the iGPU; `hermes-agent-outlook:v1.0.4` is present in containerd |
+| 7 | **Foundations** — namespaces `llama-cpp-vulkan`, `search` and `hermes`; the search secret in the search namespace; Hermes secrets; private CA and one leaf pushed into **both** `llama-cpp-vulkan` and `hermes` | Both TLS secrets present before any route is applied |
+| 8 | **Workloads** — search first, then the model (wait for the load), then Hermes; import the Hermes image into containerd first | Search pod healthy; `/health` returns ok; Hermes Webapp/API ready |
+| 9 | **First boot** — configure the model provider, MCP servers and channels; migrate or pair WhatsApp; register the Microsoft 365 app and complete the device-code auth so the Graph token lands on `/opt/data/outlook/token.json`; supply the Notion integration token; understand that the volume wins afterwards | A prompt is answered by the local model; the Outlook skill reads the calendar; WhatsApp is connected; the Notion local MCP discovers its tools |
 
 Constraints worth writing down before starting:
 
@@ -684,7 +714,7 @@ Constraints worth writing down before starting:
   before the manifest is applied.
 - **Secret before route.** Otherwise the ingress layer serves its default certificate
   and clients see a name mismatch rather than a missing-secret error.
-- **Search before consumers.** Both consumers build their tool list at startup.
+- **Search before consumers.** Both active consumers build their tool list at startup.
 - **First model load is slow.** The init container downloads ~12 GB, then the server
   loads it; first start takes minutes, and the health endpoint is unavailable until
   then.
@@ -706,11 +736,11 @@ than ambiguous.
 | GPU in the image | Listing devices from the image shows the iGPU; inside the pod the same command shows the same |
 | Model server, direct | Health endpoint OK; model list reports the loaded file and context size; a short completion returns a valid response |
 | Context budget | A 120,476-token prompt returns 200 instead of being truncated |
-| Ingress | `/llm/health` and `/llm/v1/models` over the hostname; IP URLs redirect; bare `/llm` redirects to `/llm/`; the UI loads with assets and its property endpoint |
+| Ingress | `/llm/health` and `/llm/v1/models` over the hostname; IP URLs redirect; bare `/llm` redirects to `/llm/`; the Hermes root returns `302 /login` |
 | TLS | Handshake against the hostname verifies against the installed CA; issuer and SANs are as issued; a bare-IP handshake fails by design |
-| Gateway | Root UI returns HTML; status, model list and MCP status all enumerate the expected entries |
-| Search | MCP health reports its transport; the tool catalog in the model UI lists search tools; a JavaScript-only page returns text |
-| Integrations | Mail authorization check passes; channel reports connected; plugin lists as enabled |
+| Webapp | Sign-in gate reports `auth_required: true` with the configured provider; a signed-in session reaches the chat; `/health` on 8642 returns 200 |
+| Search | MCP health reports its transport; the Hermes MCP test discovers the search tools; a JavaScript-only page returns text |
+| Integrations | Mail authorization check passes; WhatsApp reports connected; Notion's local MCP discovers its 24 tools; GitHub's MCP test succeeds |
 
 Distinguishing two identical-looking 404s was worth learning: a plain-text 404 is the
 ingress layer finding no route, while a JSON 404 carrying the server's own header means
@@ -724,14 +754,18 @@ path.
 | Gap | Consequence |
 |---|---|
 | No generation benchmark for the final model | The 4.4–4.6 t/s figures belong to the earlier dense model. Prompt processing was measured at ~630 t/s at 57k tokens and ~227 t/s at 120k; generation rate near a full window is still unmeasured |
-| Several container tags float | A byte-reproducible rebuild needs digests pinned, including the search images |
-| Certificates, tokens and OAuth clients are operator-held | A fresh install re-authorizes the mail integration and re-pairs the chat channel |
-| Interactive integration state is not in files | Refresh tokens and channel pairings live on the volume; back it up or re-do them |
-| Search is a shared dependency | Its pod restarting removes search from both consumers at once |
+| Container tags still matter | The Hermes and llama images are local builds and the search images float; a byte-reproducible rebuild needs the Hermes base pinned and the search digests recorded. The Hermes image is ~3.36 GB |
+| Certificates, tokens and OAuth clients are operator-held | A fresh install re-authorizes the mail integration, re-pairs WhatsApp and supplies the Notion integration token |
+| Interactive integration state is not in files | Graph refresh tokens, WhatsApp session files and MCP OAuth/token state live on the volume; back it up or re-do them |
+| Search is a shared dependency | Its pod restarting removes search from both active consumers at once |
 | The GPU ceiling is set in the kernel command line | It is a boot-time setting; changing it means editing GRUB, regenerating the boot config and rebooting — not a pod restart |
-| One slot | Concurrency is a queue; utility traffic is deliberately routed to a hosted model to keep the slot free |
+| Two slots | Concurrency now folds into two queues; utility traffic is still deliberately routed to a hosted model to keep the local slots free |
 | Device-code auth needs a human with a browser | A fresh install cannot complete Microsoft 365 setup unattended; the code/URL must be entered once, then the token lives on the volume |
-| Skills are not MCP tools | An id that names a skill is rejected by the tool dispatcher; instructions must name the CLI path, and `AGENTS.md` is the only place the agent reads them |
+| Skills are not MCP tools | Tools and procedures remain separate surfaces; instructions must name the skill or CLI path. The old OpenClaw `dispatch_action` caveat was agent-specific; Hermes has its own skill/tool split |
+| Hermes Webapp auth is single-owner | Basic auth admits one account; users share every chat, memory and tool. OIDC can admit multiple identities but they still act as the same owner. Separate people need separate profiles or instances |
+| The Hermes pod is less hardened than the retired OpenClaw pod | The official image starts as root, writes outside the data volume and receives the default service-account token; no NetworkPolicy exists in the `hermes` namespace |
+| The Hermes image has a broad default plugin set | 54 plugins are enabled, including Google Gemini, Google Chat and browser providers. No Gmail or Google Workspace configuration exists, but the default surface is larger than the pruned OpenClaw allowlist |
+| The OpenClaw PVC is retained | It consumes 10 GiB and its Service/CronJob objects remain; remove them once Hermes's Notion/WhatsApp behavior is confirmed |
 
 Maintenance cadence:
 
@@ -739,7 +773,7 @@ Maintenance cadence:
 |---|---|
 | Monthly | Check the certificate timer and its logs |
 | Quarterly | Back up the CA key and the agent volume; verify a restore |
-| On gateway upgrade | Back up, bump the tag, apply, run the built-in doctor, re-check MCP status, reinstall plugins if reseeded |
+| On Hermes upgrade | Back up the PVC, bump the official image tag in the derived image, rebuild/import, roll out, run `hermes doctor`, re-check MCP status and WhatsApp pairing |
 | On model server upgrade | Rebuild with a pinned revision, import, roll out, re-list devices and re-check health |
 | On model change | Check the GGUF against the memory budget, and update context length, provider window and download path together |
 | On address or hostname change | Re-issue the certificate, update host rules, redirects, CORS origins and allowed origins |
